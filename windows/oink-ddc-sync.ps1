@@ -23,7 +23,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ScriptVersion = "0.1.0"
+$ScriptVersion = "0.2.0"
 $DefaultProfileSentinel = "(default)"
 
 Add-Type -TypeDefinition @"
@@ -798,7 +798,6 @@ function Invoke-Init([string]$targetPath) {
             oink_agent_path = "/Applications/Oink.app/Contents/MacOS/oink-agent"
             oink_profiles_dir = "~/Library/Application Support/Oink/layout-profiles-v2"
             log_path = "~/Library/Logs/oink-ddc-sync.log"
-            enable_reverse_sync = $true
             center_cursor = $true
             center_min_display_width = 2000
             single_side_ddc = $true
@@ -814,10 +813,6 @@ function Invoke-Init([string]$targetPath) {
         }
         timing = @{
             poll_interval_sec = 0.15
-            ddc_probe_interval_sec = 1.5
-            ddc_debounce_count = 2
-            cooldown_after_oink_switch_sec = 6.0
-            cooldown_after_monitor_switch_sec = 5.0
             cursor_recall_delay_sec = 0.25
             cursor_warp_delay_sec = 0.10
         }

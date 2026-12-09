@@ -3,7 +3,7 @@
 > **非官方第三方配套工具（Unofficial companion tool for [Oink](https://github.com/oinkvm/oink)）。**
 > 本项目为独立开源的外挂伴侣工具，**零改动 Oink 源码**，不代表也不以 Oink 官方名义推广。
 
-为 **macOS + Windows 共用同一块物理显示器** 的 [Oink](https://github.com/oinkvm/oink) 用户提供 **DDC/CI 双向自动切输入源** 与 **切屏后静默居中鼠标** 功能。
+为 **macOS + Windows 共用同一块物理显示器** 的 [Oink](https://github.com/oinkvm/oink) 用户提供 **纯事件驱动的单边 DDC/CI 自动切输入源** 与 **切屏后静默居中鼠标** 功能。
 
 [English Documentation (README.md)](./README.md)
 
@@ -13,15 +13,13 @@
 
 当你有一台 Mac 和一台 Windows 共用同一块外接物理显示器（例如 Mac 接 DP2 / USB-C，Windows 接 DP1 / HDMI），并在 Oink 中建好了两套布局预设（例如 `Shared-Mac` 与 `Shared-Win`）时，本工具可实现近乎硬件 KVM 的体验：
 
-1. **方向 1：Oink 布局 → 显示器 DDC/CI（毫秒级响应）**
-   监听 Oink 本地 `layout-profiles-v2/*.json` 并解析 RFC 8949 `catalog_cbor`（key `4` 为当前激活 profile ID，key `5` 为 profile 列表）。在 Oink 切换布局后毫秒级触发对应输入源切换（VCP `0x60`）。
-2. **方向 2：物理按键切显示器 → 自动切 Oink 布局（反向同步）**
-   利用绝大多数显示器仅在当前活动输入口响应 DDC/CI 的硬件特性，macOS 端低频轮询 `m1ddc get input`，结合 **防抖（连续 2 次确认）**、**切换后冷却期** 以及 **熄屏 / 拔线 / 合盖暂停保护**，在你按显示器物理按键切源时，自动调用官方 `oink-agent call load_layout_profile` 同步双端 Oink 布局。
-3. **严格单边写 DDC 防黑屏撞车（实测关键避坑）**
+1. **纯事件驱动：Oink 布局 → 显示器 DDC/CI（毫秒级响应，零后台 DDC 轮询）**
+   仅监听 Oink 本地 `layout-profiles-v2/*.json` 文件变化并解析 RFC 8949 `catalog_cbor`（key `4` 为当前激活 profile ID，key `5` 为 profile 列表）。只有在你主动切换 Oink 布局时才发送一次输入源切换（VCP `0x60`）；守护进程**绝不在后台定时轮询 `m1ddc get input`**，平时对显示器 DDC/I2C 总线零打扰。
+2. **严格单边写 DDC 防黑屏撞车（实测关键避坑）**
    如果在布局切换时双端同时写 VCP `0x60`，极易触发显示器 I2C/AUX 总线竞争导致二次重握手黑屏。默认开启 `single_side_ddc: true`：
    - **macOS 端**：只在切到 Windows 布局时写 Windows 输入口，切回 Mac 时**绝不写 DDC**（完全交给 Windows `dxva2.dll` 切回 Mac 口）。
    - **Windows 端**：只在切回 Mac 布局时写 Mac 输入口，切去 Windows 时**绝不写 DDC**（完全交给 macOS `m1ddc` 切去 Win 口）。
-4. **切屏后静默把光标放到共用大屏正中（零弹窗通知）**
+3. **切屏后静默把光标放到共用大屏正中（零弹窗通知）**
    - 切回 **macOS**：调用 `oink-agent return-pointer-home`（静默召回焦点，不会像 `lock_focus_to` 那样弹「已锁定指针」通知）+ CoreGraphics `CGWarpMouseCursorPosition` / `CGEventPost` 将光标移至共用大屏中央。
    - 切去 **Windows**：调用 `oink-agent.exe return-pointer-home` + Win32 `SetCursorPos` / `mouse_event` 将光标移至共用大屏中央。
 
@@ -36,15 +34,15 @@
 └────────────────────────▲───────────────────────────▲────────────────────┘
                          │ m1ddc                     │ dxva2.dll
                          │（仅写 Mac→Win，           │（仅写 Win→Mac）
-                         │ 并低频探测物理切源）       │
+                         │ 零后台 DDC 轮询）          │
 ┌────────────────────────┴──────────────┐ ┌──────────┴────────────────────┐
 │  macOS: macos/oink_ddc_sync.py        │ │ Windows: windows/oink-ddc-sync│
 │  • 监听 layout-profiles-v2/*.json     │ │ • 监听 layout-profiles-v2     │
 │  • 解码 RFC 8949 catalog_cbor         │ │ • 解码 RFC 8949 catalog_cbor  │
-│  • 反向同步调用官方 CLI               │ │ • 切回 Mac：写 VCP 0x60       │
-│    oink-agent call load_layout_profile│ │ • 切去 Win：跳过 DDC +        │
-│  • 切回 Mac：跳过 DDC +               │ │   return-pointer-home +       │
-│    return-pointer-home + 光标居中     │ │   SetCursorPos 光标居中       │
+│  • 切去 Win：写 VCP 0x60              │ │ • 切回 Mac：写 VCP 0x60       │
+│  • 切回 Mac：跳过 DDC +               │ │ • 切去 Win：跳过 DDC +        │
+│    return-pointer-home + 光标居中     │ │   return-pointer-home +       │
+│                                       │ │   SetCursorPos 光标居中       │
 └───────────────────────────────────────┘ └───────────────────────────────┘
 ```
 
@@ -135,12 +133,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\uninstall.ps1 -Pur
 | `inputs.mac` / `inputs.windows` | 两端对应的 DDC/CI VCP `0x60` 输入源编号 |
 | `inputs.control` | `m1ddc` 控制名（默认 `"input"`，部分 LG 显示器可改为 `"input-alt"`） |
 | `macos.display_selector` | `m1ddc display list` 输出的显示器 UUID/编号（仅有一块外接屏时也可留空） |
-| `macos.enable_reverse_sync` | 是否启用物理按键反向同步到 Oink 布局（默认 `true`） |
 | `macos.single_side_ddc` / `windows.single_side_ddc` | 严格单边写 DDC 开关（强烈建议保持 `true`，防止双口撞车黑屏） |
 | `macos.center_cursor` / `windows.center_cursor` | 切屏后是否静默 `return-pointer-home` 并居中鼠标（默认 `true`） |
 | `macos.read_wait_ms` | 可选 `m1ddc --read-wait` 毫秒数（`0` 表示沿用 `m1ddc` 默认 50ms） |
 | `windows.monitor_match` | 可选匹配子串（匹配 Win32 `DeviceID` / `DeviceString` / 物理显示器描述；留空则自动按当前 Win 输入口或主屏匹配） |
-| `timing.*` | 轮询间隔（`0.15s`）、DDC 探测间隔（`1.5s`）、防抖次数（`2`）、冷却时间（`6.0s` / `5.0s`）及光标居中延迟 |
+| `timing.*` | 本地布局文件监听间隔（`poll_interval_sec: 0.15`）及光标居中延迟（`0.25s` / `0.10s`）；旧版 v0.1.0 反向同步字段（如 `enable_reverse_sync`、`ddc_probe_interval_sec`）会被安全忽略 |
 
 ---
 
@@ -152,7 +149,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\uninstall.ps1 -Pur
    长期开着 Oink 的 WebKit 主界面窗口会带来额外的窗口重绘 CPU/GPU 占用，关掉窗口后后台服务照常工作且更省电流畅。
 3. **为什么要坚持单边写 DDC？**
    Oink 布局状态会几乎同时同步到双端，如果 Mac 和 Windows 在同一时刻都向显示器发送 VCP `0x60`，极易触发总线冲突与二次重握手黑屏。只由「当前正在显示的那一端」发指令切走，稳定性大幅提升。
-4. **手动测试 DDC 切换与诊断**
+4. **为什么绝不在后台定时轮询 `m1ddc get input`？（v0.2.0 重要避坑）**
+   实测发现，在 macOS 系统负载较高时，每 1.5 秒轮询一次 `m1ddc get input` 会频繁超时或偶发 `DDC communication failure`。若将此类通信异常误判为显示器物理切源，会导致 Oink 在 Mac/Win 布局间反复自动乱切（进而触发 Windows 端不断切源引发黑屏），高频率读 DDC 总线甚至可能导致外接 DP 显示器直接掉线。因此自 `v0.2.0` 起彻底移除后台 DDC 定时轮询，仅在 Oink 布局文件变化时事件触发单次切源（`--probe-once` 仅保留作手动一次性诊断命令）。
+5. **手动测试 DDC 切换与诊断**
    - macOS：`python3 macos/oink_ddc_sync.py --switch-now 15`、`python3 macos/oink_ddc_sync.py --probe-once`
    - Windows：`powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\oink-ddc-sync.ps1 -SwitchNow 16`
 

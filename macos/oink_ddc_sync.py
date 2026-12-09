@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
-"""oink-ddc-sync (macOS): Bi-directional sync between Oink layout profiles and
-a shared physical monitor's DDC/CI input source.
+"""oink-ddc-sync (macOS): Event-driven single-side DDC/CI monitor input switching
+and silent cursor centering for Oink layout profiles.
 
 Unofficial companion tool for Oink (https://github.com/oinkvm/oink).
 
-Directions:
-  1. Oink layout -> Monitor DDC/CI (via m1ddc):
+How it works:
+  1. Oink layout -> Monitor DDC/CI (via m1ddc, event-driven only):
        Watches Oink's layout-profiles-v2/*.json (RFC 8949 catalog_cbor).
        With single_side_ddc enabled (default), macOS ONLY writes the Windows
        input code when switching to the Windows layout, and never writes DDC
        when switching back to Mac (Windows handles Win->Mac via dxva2.dll),
        avoiding dual-port VCP 0x60 collisions and black-screen re-handshakes.
-  2. Physical monitor input -> Oink layout (via official oink-agent CLI):
-       Polls `m1ddc get input` at low frequency with debounce, cooldown, and
-       display sleep/disconnect protection, then calls
-       `oink-agent call load_layout_profile` to keep Oink layouts aligned.
-  3. Silent cursor centering:
+       The daemon NEVER polls `m1ddc get input` in the background, because
+       repeated DDC/CI reads under load can time out, trigger false switches,
+       or drop the external DisplayPort link.
+  2. Silent cursor centering:
        When returning to the Mac layout, calls `oink-agent return-pointer-home`
        (no toast notification) and warps the pointer to the center of the shared
        external display using CoreGraphics.
@@ -35,11 +34,10 @@ import struct
 import subprocess
 import sys
 import time
-import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 DEFAULT_PROFILE_SENTINEL = "(default)"
 PLACEHOLDER_SELECTORS = {"", "YOUR-DISPLAY-UUID-OR-INDEX", "YOUR-DISPLAY-UUID-HERE"}
@@ -72,7 +70,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "oink_agent_path": "/Applications/Oink.app/Contents/MacOS/oink-agent",
         "oink_profiles_dir": "~/Library/Application Support/Oink/layout-profiles-v2",
         "log_path": "~/Library/Logs/oink-ddc-sync.log",
-        "enable_reverse_sync": True,
         "center_cursor": True,
         "center_min_display_width": 2000,
         "single_side_ddc": True,
@@ -88,10 +85,6 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "timing": {
         "poll_interval_sec": 0.15,
-        "ddc_probe_interval_sec": 1.5,
-        "ddc_debounce_count": 2,
-        "cooldown_after_oink_switch_sec": 6.0,
-        "cooldown_after_monitor_switch_sec": 5.0,
         "cursor_recall_delay_sec": 0.25,
         "cursor_warp_delay_sec": 0.10,
     },
@@ -183,19 +176,12 @@ def validate_config(cfg: Dict[str, Any]) -> List[str]:
 
     for key in (
         "poll_interval_sec",
-        "ddc_probe_interval_sec",
-        "cooldown_after_oink_switch_sec",
-        "cooldown_after_monitor_switch_sec",
         "cursor_recall_delay_sec",
         "cursor_warp_delay_sec",
     ):
         val = timing.get(key)
         if not isinstance(val, (int, float)) or val < 0:
             errors.append(f"timing.{key} must be a non-negative number")
-
-    debounce = timing.get("ddc_debounce_count")
-    if not isinstance(debounce, int) or debounce < 1:
-        errors.append("timing.ddc_debounce_count must be an integer >= 1")
 
     return errors
 
@@ -495,8 +481,8 @@ def build_m1ddc_cmd(
 def classify_probe_output(
     returncode: int, output: str, mac_input: int, win_input: int
 ) -> str:
-    """Classify `m1ddc get input` result into:
-    'mac', 'win', 'disconnected', 'other', or 'unknown'.
+    """Classify one-shot diagnostic `m1ddc get input` result into:
+    'mac', 'win', 'disconnected', 'ddc_error', 'other', or 'unknown'.
     """
     text = (output or "").strip()
     if returncode == 0:
@@ -517,7 +503,7 @@ def classify_probe_output(
     if "does not exist" in low or "could not find" in low:
         return "disconnected"
     if "ddc communication failure" in low or "no valid reply" in low:
-        return "win"
+        return "ddc_error"
     return "unknown"
 
 
@@ -545,19 +531,6 @@ def parse_m1ddc_display_list(output: str) -> List[Dict[str, str]]:
     return displays
 
 
-def find_profile_id_in_agent_state(
-    state: Dict[str, Any], target_layout: str, fallback_id: str = ""
-) -> Optional[str]:
-    for p in state.get("profiles") or []:
-        name_obj = p.get("name") or {}
-        kind = name_obj.get("kind")
-        if kind == "custom" and name_obj.get("value") == target_layout:
-            return p.get("id")
-        if kind == "default" and target_layout in (DEFAULT_PROFILE_SENTINEL, "default"):
-            return p.get("id")
-    return fallback_id or None
-
-
 # ---------------------------------------------------------------------------
 # Sync daemon
 # ---------------------------------------------------------------------------
@@ -573,10 +546,6 @@ class MonitorSyncDaemon:
 
         self.layout_mac: str = self.layouts["mac"]
         self.layout_win: str = self.layouts["windows"]
-        self.fallback_ids: Dict[str, str] = {
-            self.layout_mac: (self.layouts.get("fallback_profile_ids") or {}).get("mac", ""),
-            self.layout_win: (self.layouts.get("fallback_profile_ids") or {}).get("windows", ""),
-        }
 
         self.mac_input: int = int(self.inputs["mac"])
         self.win_input: int = int(self.inputs["windows"])
@@ -589,7 +558,12 @@ class MonitorSyncDaemon:
         self.oink_agent_bin: Optional[str] = find_oink_agent(
             self.mac_cfg.get("oink_agent_path", "")
         )
-        self.enable_reverse_sync: bool = bool(self.mac_cfg.get("enable_reverse_sync", True))
+        # Background `m1ddc get input` polling was removed in v0.2.0 because
+        # periodic DDC reads under load can time out, flip layouts spuriously,
+        # or drop the external DisplayPort link.
+        self._legacy_reverse_sync_requested: bool = bool(
+            self.mac_cfg.get("enable_reverse_sync", False)
+        )
         self.center_cursor: bool = bool(self.mac_cfg.get("center_cursor", True))
         self.center_min_display_width: int = int(
             self.mac_cfg.get("center_min_display_width", 2000)
@@ -597,26 +571,11 @@ class MonitorSyncDaemon:
         self.single_side_ddc: bool = bool(self.mac_cfg.get("single_side_ddc", True))
         self.read_wait_ms: int = int(self.mac_cfg.get("read_wait_ms", 0))
 
-        self.state_to_layout = {
-            "mac": self.layout_mac,
-            "win": self.layout_win,
-        }
-
         # State machine variables
         self.running = True
-        self.last_raw_probe: Optional[str] = None
         self.last_path: Optional[str] = None
         self.last_stat: Optional[Tuple[int, int, int]] = None
         self.last_profile: Optional[str] = None
-
-        self.confirmed_monitor: Optional[str] = None
-        self.pending_monitor: Optional[str] = None
-        self.pending_count: int = 0
-        self.startup_aligned: bool = False
-        self.needs_reseed: bool = False
-        self.suppress_reverse_until: float = 0.0
-        self.suppress_ddc_until: float = 0.0
-        self.next_probe_at: float = 0.0
 
     def log(self, msg: str) -> None:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -684,11 +643,11 @@ class MonitorSyncDaemon:
             self.log(f"cursor center warning ({reason}): {exc}")
 
     def probe_monitor_state(self) -> str:
-        """Return 'mac', 'win', 'disconnected', 'asleep', 'other', or 'unknown'."""
+        """One-shot diagnostic probe (used only by `--probe-once`, never polled).
+
+        Returns 'mac', 'win', 'disconnected', 'asleep', 'ddc_error', 'other', or 'unknown'.
+        """
         if all_displays_asleep():
-            if self.last_raw_probe != "asleep":
-                self.last_raw_probe = "asleep"
-                self.log("probe raw: displays asleep")
             return "asleep"
         if not self.m1ddc_bin or not os.path.exists(self.m1ddc_bin):
             return "unknown"
@@ -702,18 +661,11 @@ class MonitorSyncDaemon:
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=2.5)
             out = (res.stdout + res.stderr).strip()
-            raw_sig = f"rc={res.returncode} out={out!r}"
-            if raw_sig != self.last_raw_probe:
-                self.last_raw_probe = raw_sig
-                self.log(f"probe raw changed: {raw_sig}")
             return classify_probe_output(
                 res.returncode, out, self.mac_input, self.win_input
             )
         except subprocess.TimeoutExpired:
-            if self.last_raw_probe != "timeout":
-                self.last_raw_probe = "timeout"
-                self.log("probe raw changed: timeout")
-            return "unknown"
+            return "ddc_error"
         except Exception as exc:
             self.log(f"probe warning: {exc}")
             return "unknown"
@@ -742,112 +694,15 @@ class MonitorSyncDaemon:
             self.log(f"DDC error ({reason}): {exc}")
             return False
 
-    def switch_oink_layout(self, target_layout: str, reason: str) -> bool:
-        """Switch Oink layout via the official oink-agent CLI."""
-        if not self.oink_agent_bin or not os.path.exists(self.oink_agent_bin):
-            self.log("oink-agent binary not found; cannot switch Oink layout")
-            return False
-
-        for attempt in range(2):
-            try:
-                res = subprocess.run(
-                    [self.oink_agent_bin, "call", "layout_profiles"],
-                    capture_output=True,
-                    text=True,
-                    timeout=4,
-                )
-                if res.returncode != 0:
-                    self.log(
-                        f"oink-agent layout_profiles rc={res.returncode}: "
-                        f"{(res.stdout + res.stderr).strip()}"
-                    )
-                    return False
-                state = json.loads(res.stdout)
-                op = state.get("operation") or {}
-                if op.get("status") == "running" and attempt == 0:
-                    time.sleep(0.4)
-                    continue
-
-                target_id = find_profile_id_in_agent_state(
-                    state, target_layout, self.fallback_ids.get(target_layout, "")
-                )
-                if not target_id:
-                    self.log(f"reverse sync: profile id not found for {target_layout!r}")
-                    return False
-
-                if state.get("active_profile_id") == target_id:
-                    self.log(f"reverse sync ({reason}): Oink already on {target_layout!r}")
-                    return True
-
-                token = state.get("token")
-                if not token:
-                    self.log("reverse sync: missing layout_profiles token")
-                    return False
-
-                payload = json.dumps(
-                    {
-                        "request_id": str(uuid.uuid4()),
-                        "expected_token": token,
-                        "profile_id": target_id,
-                    }
-                )
-                res2 = subprocess.run(
-                    [self.oink_agent_bin, "call", "load_layout_profile", payload],
-                    capture_output=True,
-                    text=True,
-                    timeout=6,
-                )
-                out2 = (res2.stdout + res2.stderr).strip()
-                if res2.returncode == 0:
-                    try:
-                        reply = json.loads(res2.stdout)
-                        if reply.get("error"):
-                            self.log(
-                                f"reverse sync attempt {attempt + 1} error: {reply['error']}"
-                            )
-                            time.sleep(0.25)
-                            continue
-                    except Exception:
-                        pass
-                    self.log(
-                        f"reverse sync ({reason}): switched Oink layout -> {target_layout!r}"
-                    )
-                    return True
-                self.log(f"reverse sync attempt {attempt + 1} rc={res2.returncode}: {out2}")
-                time.sleep(0.25)
-            except Exception as exc:
-                self.log(f"reverse sync exception (attempt {attempt + 1}): {exc}")
-                time.sleep(0.25)
-        return False
-
-    def handle_layout_change(self, new_profile: str, now: float) -> None:
+    def handle_layout_change(self, new_profile: str, now: Optional[float] = None) -> None:
+        _ = now
         prev_profile = self.last_profile
         self.last_profile = new_profile
-        if now < self.suppress_ddc_until:
-            self.log(
-                f"layout changed: {prev_profile!r} -> {new_profile!r} "
-                "(from reverse sync, skip DDC)"
-            )
-            return
-
         self.log(f"layout changed: {prev_profile!r} -> {new_profile!r}")
-        if new_profile in (self.layout_mac, self.layout_win):
-            self.suppress_reverse_until = now + float(
-                self.timing["cooldown_after_oink_switch_sec"]
-            )
-            self.needs_reseed = True
-            self.pending_monitor = None
-            self.pending_count = 0
 
         target_input = self.ddc_target_for_layout(new_profile)
         if target_input is not None:
-            expected_state = "win" if new_profile == self.layout_win else "mac"
-            if self.confirmed_monitor != expected_state:
-                self.switch_monitor_input(target_input, f"layout={new_profile}")
-            else:
-                self.log(
-                    f"monitor already confirmed on {self.confirmed_monitor}, skip DDC write"
-                )
+            self.switch_monitor_input(target_input, f"layout={new_profile}")
         elif new_profile == self.layout_mac:
             self.log(
                 f"layout={new_profile!r}: skipping Mac-side DDC write "
@@ -857,85 +712,11 @@ class MonitorSyncDaemon:
         if new_profile == self.layout_mac:
             self.center_cursor_on_shared_display(f"layout={new_profile}")
 
-    def handle_probe_observation(self, obs: str, now: float) -> None:
-        if obs in ("disconnected", "asleep"):
-            if not self.needs_reseed and self.confirmed_monitor is not None:
-                self.log(f"monitor state={obs}; pausing reverse sync until back online")
-            self.needs_reseed = True
-            self.pending_monitor = None
-            self.pending_count = 0
-            return
-
-        if obs not in ("mac", "win"):
-            return
-
-        if obs == self.pending_monitor:
-            self.pending_count += 1
-        else:
-            self.pending_monitor = obs
-            self.pending_count = 1
-
-        if self.pending_count < int(self.timing["ddc_debounce_count"]):
-            return
-
-        if self.confirmed_monitor is None:
-            self.confirmed_monitor = obs
-            self.log(f"initial physical monitor state confirmed: {self.confirmed_monitor}")
-            if not self.startup_aligned:
-                self.startup_aligned = True
-                expected_layout = self.state_to_layout[self.confirmed_monitor]
-                if (
-                    self.last_profile in (self.layout_mac, self.layout_win)
-                    and self.last_profile != expected_layout
-                ):
-                    self.log(
-                        f"startup mismatch: monitor={self.confirmed_monitor} vs "
-                        f"layout={self.last_profile!r}; auto-aligning"
-                    )
-                    self.suppress_ddc_until = now + float(
-                        self.timing["cooldown_after_monitor_switch_sec"]
-                    )
-                    if self.switch_oink_layout(
-                        expected_layout, f"startup monitor={self.confirmed_monitor}"
-                    ):
-                        self.last_profile = expected_layout
-            return
-
-        if self.needs_reseed:
-            self.confirmed_monitor = obs
-            self.needs_reseed = False
-            self.log(f"re-seeded physical monitor baseline: {self.confirmed_monitor}")
-            return
-
-        if obs != self.confirmed_monitor:
-            old_mon = self.confirmed_monitor
-            self.confirmed_monitor = obs
-            target_layout = self.state_to_layout[self.confirmed_monitor]
-            self.log(f"physical monitor switched: {old_mon} -> {self.confirmed_monitor}")
-            self.suppress_ddc_until = now + float(
-                self.timing["cooldown_after_monitor_switch_sec"]
-            )
-            if self.switch_oink_layout(
-                target_layout, f"monitor {old_mon}->{self.confirmed_monitor}"
-            ):
-                self.last_profile = target_layout
-                self._refresh_catalog_stat()
-                if target_layout == self.layout_mac:
-                    self.center_cursor_on_shared_display(
-                        f"monitor {old_mon}->{self.confirmed_monitor}"
-                    )
-
-    def _refresh_catalog_stat(self) -> None:
-        p = get_latest_catalog_file(self.profiles_dir)
-        if p and os.path.exists(p):
-            st = os.stat(p)
-            self.last_path = p
-            self.last_stat = (st.st_ino, st.st_mtime_ns, st.st_size)
-
     def run_once(self, now: Optional[float] = None) -> None:
         now = time.monotonic() if now is None else now
 
-        # 1) Forward direction: watch Oink layout catalog -> DDC / cursor center
+        # Pure event-driven forward sync: watch Oink layout catalog -> single-side DDC / cursor center.
+        # Background `m1ddc get input` polling is intentionally absent to protect the DDC/CI bus.
         try:
             p = get_latest_catalog_file(self.profiles_dir)
             if p:
@@ -951,16 +732,6 @@ class MonitorSyncDaemon:
             pass
         except Exception as exc:
             self.log(f"catalog loop warning: {exc}")
-
-        # 2) Reverse direction: probe physical monitor input -> Oink layout
-        if (
-            self.enable_reverse_sync
-            and now >= self.next_probe_at
-            and now >= self.suppress_reverse_until
-        ):
-            self.next_probe_at = now + float(self.timing["ddc_probe_interval_sec"])
-            obs = self.probe_monitor_state()
-            self.handle_probe_observation(obs, time.monotonic())
 
     def run_forever(self) -> None:
         def _handle_sig(signum, _frame):
@@ -980,9 +751,15 @@ class MonitorSyncDaemon:
             except Exception as exc:
                 self.log(f"initial catalog read warning: {exc}")
 
-        mode = "bi-directional" if self.enable_reverse_sync else "forward-only"
+        if self._legacy_reverse_sync_requested:
+            self.log(
+                "NOTICE: macos.enable_reverse_sync is ignored in v0.2.0+; "
+                "background `m1ddc get input` polling was removed to prevent DDC timeouts, "
+                "spurious layout flips, and external display disconnects."
+            )
+
         self.log(
-            f"oink-ddc-sync v{__version__} ({mode}, single_side_ddc={self.single_side_ddc}) "
+            f"oink-ddc-sync v{__version__} (event-driven, single_side_ddc={self.single_side_ddc}) "
             f"started; mac={self.layout_mac!r}({self.mac_input}) "
             f"win={self.layout_win!r}({self.win_input}) initial_layout={self.last_profile!r}"
         )
@@ -1205,7 +982,6 @@ def cmd_init(target_path: str) -> int:
     control = _prompt("m1ddc control name ('input' or 'input-alt' for some LG monitors)", "input")
 
     # 4. Options
-    rev = _prompt("Enable reverse sync (physical monitor button -> Oink layout)? (y/n)", "y")
     center = _prompt("Silently center cursor on shared display when returning to Mac? (y/n)", "y")
 
     cfg["layouts"]["mac"] = mac_layout
@@ -1218,7 +994,6 @@ def cmd_init(target_path: str) -> int:
     cfg["macos"]["oink_agent_path"] = (
         oink_agent_bin or "/Applications/Oink.app/Contents/MacOS/oink-agent"
     )
-    cfg["macos"]["enable_reverse_sync"] = rev.lower().startswith("y")
     cfg["macos"]["center_cursor"] = center.lower().startswith("y")
 
     errors = validate_config(cfg)
@@ -1242,7 +1017,7 @@ def cmd_init(target_path: str) -> int:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="oink-ddc-sync",
-        description="Bi-directional sync between Oink layout profiles and a shared monitor's DDC/CI input (macOS).",
+        description="Event-driven single-side DDC/CI monitor input switching and silent cursor centering for Oink (macOS).",
     )
     parser.add_argument(
         "--config",

@@ -3,7 +3,7 @@
 > **Unofficial companion tool for [Oink](https://github.com/oinkvm/oink).**
 > This is an independent third-party project. It makes **zero modifications** to Oink's source code and is not affiliated with or endorsed by Oink.
 
-Bi-directional **DDC/CI monitor input switching** + **silent cursor centering** for a **macOS + Windows** setup sharing one physical external monitor with [Oink](https://github.com/oinkvm/oink).
+Event-driven **single-side DDC/CI monitor input switching** + **silent cursor centering** for a **macOS + Windows** setup sharing one physical external monitor with [Oink](https://github.com/oinkvm/oink).
 
 [中文文档 (README.zh-CN.md)](./README.zh-CN.md)
 
@@ -13,15 +13,13 @@ Bi-directional **DDC/CI monitor input switching** + **silent cursor centering** 
 
 When a Mac and a Windows PC share the same physical monitor (e.g., Mac on DP2 / USB-C, Windows on DP1 / HDMI) alongside Oink's layout profiles:
 
-1. **Oink Layout → Monitor Input (millisecond response)**
-   Watches Oink's local `layout-profiles-v2/*.json` files and decodes RFC 8949 `catalog_cbor` (key `4`: active profile ID, key `5`: profile list). Switching Oink's layout profile immediately switches the monitor's DDC/CI input source (VCP `0x60`).
-2. **Monitor Physical Button → Oink Layout (reverse sync)**
-   Because most monitors only answer DDC/CI queries on their currently active input port, the macOS daemon polls `m1ddc get input` at low frequency with **debounce** (2 consecutive readings), **post-switch cooldown**, and **display sleep / cable unplug / clamshell protection**. When you switch inputs with the monitor's physical OSD button, macOS automatically calls the official `oink-agent call load_layout_profile` CLI so both machines stay aligned.
-3. **Strict Single-Side DDC Write (prevents black-screen collisions)**
+1. **Event-Driven Oink Layout → Monitor Input (millisecond response, zero background DDC polling)**
+   Watches Oink's local `layout-profiles-v2/*.json` files and decodes RFC 8949 `catalog_cbor` (key `4`: active profile ID, key `5`: profile list). Switching Oink's layout profile immediately triggers a single DDC/CI input write (VCP `0x60`). The daemon **never** polls `m1ddc get input` in the background, keeping the monitor's I2C/AUX bus completely quiet when idle.
+2. **Strict Single-Side DDC Write (prevents black-screen collisions)**
    If both machines send VCP `0x60` when a layout switches, many monitors enter a double re-handshake and black-screen flicker. By default (`single_side_ddc: true`):
    - **macOS** *only* sends DDC when switching **Mac → Windows** (`m1ddc`), and **never** writes DDC when switching back to Mac.
    - **Windows** *only* sends DDC when switching **Windows → Mac** (Win32 `dxva2.dll`), and **never** writes DDC when switching to Windows.
-4. **Silent Cursor Centering (zero toast popups)**
+3. **Silent Cursor Centering (zero toast popups)**
    - Switching to **macOS**: calls `oink-agent return-pointer-home` (silently recalls focus without the "pointer locked" toast caused by `lock_focus_to`) and warps the pointer to the center of the shared display via CoreGraphics (`CGWarpMouseCursorPosition` + `CGEventPost`).
    - Switching to **Windows**: calls `oink-agent.exe return-pointer-home` and centers the pointer on the shared display via Win32 (`SetCursorPos` + `mouse_event`).
 
@@ -35,16 +33,16 @@ When a Mac and a Windows PC share the same physical monitor (e.g., Mac on DP2 / 
 │             Port A (e.g. DP2 = 16)       Port B (e.g. DP1 = 15)         │
 └────────────────────────▲───────────────────────────▲────────────────────┘
                          │ m1ddc                     │ dxva2.dll
-                         │ (ONLY writes Mac->Win     │ (ONLY writes Win->Mac)
-                         │  + polls physical input)  │
+                         │ (ONLY writes Mac->Win;    │ (ONLY writes Win->Mac)
+                         │  zero background polling) │
 ┌────────────────────────┴──────────────┐ ┌──────────┴────────────────────┐
 │  macOS: macos/oink_ddc_sync.py        │ │ Windows: windows/oink-ddc-sync│
 │  • Watches layout-profiles-v2/*.json  │ │ • Watches layout-profiles-v2  │
 │  • Decodes RFC 8949 catalog_cbor      │ │ • Decodes RFC 8949 catalog_cbor
-│  • Reverse sync via official          │ │ • On Shared-Mac: write VCP 60 │
-│    `oink-agent call load_layout_profile`│ • On Shared-Win: skip DDC +   │
-│  • On Shared-Mac: skip DDC +          │ │   `return-pointer-home` +     │
-│    `return-pointer-home` + CG warp    │ │   SetCursorPos center         │
+│  • On Shared-Win: write VCP 0x60      │ │ • On Shared-Mac: write VCP 60 │
+│  • On Shared-Mac: skip DDC +          │ │ • On Shared-Win: skip DDC +   │
+│    `return-pointer-home` + CG warp    │ │   `return-pointer-home` +     │
+│                                       │ │   SetCursorPos center         │
 └───────────────────────────────────────┘ └───────────────────────────────┘
 ```
 
@@ -135,12 +133,11 @@ Start from [`config.example.json`](./config.example.json) or generate one with `
 | `inputs.mac` / `inputs.windows` | DDC/CI VCP `0x60` input codes for each host |
 | `inputs.control` | `m1ddc` control name (`"input"` by default, or `"input-alt"` for select LG displays) |
 | `macos.display_selector` | Selector from `m1ddc display list` (UUID, index, `serial=...`, or blank for single external display) |
-| `macos.enable_reverse_sync` | Poll monitor input on macOS to sync physical OSD button switches back to Oink (default: `true`) |
 | `macos.single_side_ddc` / `windows.single_side_ddc` | Keep `true` so only the active host writes VCP `0x60` (prevents black-screen collisions) |
 | `macos.center_cursor` / `windows.center_cursor` | Silently call `return-pointer-home` + warp cursor to the center of the shared monitor (default: `true`) |
 | `macos.read_wait_ms` | Optional `m1ddc --read-wait` delay in ms (0 = m1ddc default 50ms) |
 | `windows.monitor_match` | Optional substring matching Win32 monitor `DeviceID`, `DeviceString`, or description (blank = auto-match by current Windows input code / primary monitor) |
-| `timing.*` | Polling interval (`0.15s`), DDC probe interval (`1.5s`), debounce (`2`), cooldowns (`6.0s` / `5.0s`), cursor delays |
+| `timing.*` | Local file watch interval (`poll_interval_sec: 0.15`), cursor recall/warp delays (`0.25s` / `0.10s`). Legacy v0.1.0 reverse-sync keys (`enable_reverse_sync`, `ddc_probe_interval_sec`, etc.) are safely ignored. |
 
 ---
 
@@ -152,7 +149,9 @@ Start from [`config.example.json`](./config.example.json) or generate one with `
    Leaving only the background `oink-backend` running (instead of keeping the WebKit UI window open) avoids unnecessary CPU/GPU usage from window redraws.
 3. **Why Not Write DDC From Both Sides?**
    When Oink syncs a layout switch to both machines almost simultaneously, dual-side VCP `0x60` writes race on the monitor's I2C/AUX bus and trigger a second link re-handshake (black screen). Keeping `single_side_ddc: true` eliminates this completely.
-4. **Testing DDC Manually**
+4. **Why Background `m1ddc get input` Polling Was Removed (v0.2.0)**
+   In real-world testing under macOS system load, polling `m1ddc get input` every 1.5s intermittently times out or returns `DDC communication failure`. Treating those transient read errors as a physical input switch causes Oink to flip layouts back and forth (repeated black screens as Windows keeps switching inputs) and can even drop the external DisplayPort link. As of `v0.2.0`, the daemon is strictly event-driven on Oink layout file changes and never polls the DDC bus in the background (`--probe-once` remains available for manual one-shot diagnostics).
+5. **Testing DDC Manually**
    - macOS: `python3 macos/oink_ddc_sync.py --switch-now 15` and `--probe-once`
    - Windows: `powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\oink-ddc-sync.ps1 -SwitchNow 16`
 

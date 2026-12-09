@@ -150,10 +150,19 @@ class TestConfigAndHelpers(unittest.TestCase):
         self.assertEqual(sync.classify_probe_output(0, "16\n", 16, 15), "mac")
         self.assertEqual(sync.classify_probe_output(0, "15", 16, 15), "win")
         self.assertEqual(sync.classify_probe_output(0, "17", 16, 15), "other")
-        self.assertEqual(sync.classify_probe_output(1, "DDC communication failure", 16, 15), "win")
-        self.assertEqual(sync.classify_probe_output(1, "no valid reply", 16, 15), "win")
+        self.assertEqual(sync.classify_probe_output(1, "DDC communication failure", 16, 15), "ddc_error")
+        self.assertEqual(sync.classify_probe_output(1, "no valid reply", 16, 15), "ddc_error")
         self.assertEqual(sync.classify_probe_output(1, "Display does not exist", 16, 15), "disconnected")
         self.assertEqual(sync.classify_probe_output(1, "unexpected error", 16, 15), "unknown")
+
+    def test_legacy_v010_config_fields_remain_valid(self):
+        cfg = _make_valid_config()
+        cfg["macos"]["enable_reverse_sync"] = True
+        cfg["timing"]["ddc_probe_interval_sec"] = 1.5
+        cfg["timing"]["ddc_debounce_count"] = 2
+        cfg["timing"]["cooldown_after_oink_switch_sec"] = 6.0
+        cfg["timing"]["cooldown_after_monitor_switch_sec"] = 5.0
+        self.assertEqual(sync.validate_config(cfg), [])
 
     def test_parse_m1ddc_display_list(self):
         sample = "[1] Generic 4K Display (11111111-2222-3333-4444-555555555555)\n[2] (null) (AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE)\n"
@@ -170,7 +179,6 @@ class TestDaemonStateMachine(unittest.TestCase):
         cfg = _make_valid_config()
         daemon = sync.MonitorSyncDaemon(cfg)
         daemon.last_profile = "Shared-Mac"
-        daemon.confirmed_monitor = "mac"
 
         with mock.patch.object(daemon, "switch_monitor_input") as mock_ddc, mock.patch.object(
             daemon, "center_cursor_on_shared_display"
@@ -186,50 +194,77 @@ class TestDaemonStateMachine(unittest.TestCase):
             mock_ddc.assert_not_called()
             mock_center.assert_called_once_with("layout=Shared-Mac")
 
-    def test_reverse_sync_debounce_and_sleep_reseed(self):
-        cfg = _make_valid_config()
-        daemon = sync.MonitorSyncDaemon(cfg)
-        daemon.last_profile = "Shared-Mac"
+    def test_run_once_never_polls_m1ddc_even_with_legacy_reverse_sync_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            id_mac = b"\xaa\xbb\xcc\xdd"
+            id_win = b"\x11\x22\x33\x44"
+            catalog_path = os.path.join(td, "catalog.json")
+            with open(catalog_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "catalog_cbor": _build_sample_catalog_b64(
+                            active_id=id_mac,
+                            profiles=[(id_mac, "Shared-Mac"), (id_win, "Shared-Win")],
+                        )
+                    },
+                    f,
+                )
 
-        with mock.patch.object(daemon, "switch_oink_layout", return_value=True) as mock_oink, mock.patch.object(
-            daemon, "center_cursor_on_shared_display"
-        ) as mock_center:
-            # Initial baseline confirmation requires 2 samples
-            daemon.handle_probe_observation("mac", now=10.0)
-            self.assertIsNone(daemon.confirmed_monitor)
-            daemon.handle_probe_observation("mac", now=11.5)
-            self.assertEqual(daemon.confirmed_monitor, "mac")
-            mock_oink.assert_not_called()
+            cfg = _make_valid_config()
+            cfg["macos"]["oink_profiles_dir"] = td
+            cfg["macos"]["enable_reverse_sync"] = True
+            daemon = sync.MonitorSyncDaemon(cfg)
+            st = os.stat(catalog_path)
+            daemon.last_path = catalog_path
+            daemon.last_stat = (st.st_ino, st.st_mtime_ns, st.st_size)
+            daemon.last_profile = "Shared-Mac"
 
-            # Single transient 'win' should NOT switch Oink
-            daemon.handle_probe_observation("win", now=13.0)
-            mock_oink.assert_not_called()
+            with mock.patch.object(daemon, "probe_monitor_state") as mock_probe, mock.patch.object(
+                daemon, "switch_monitor_input"
+            ) as mock_ddc, mock.patch.object(
+                daemon, "center_cursor_on_shared_display"
+            ) as mock_center:
+                # Repeated idle ticks must never touch DDC/CI
+                for t in (1.0, 3.0, 5.0, 10.0, 30.0):
+                    daemon.run_once(now=t)
+                mock_probe.assert_not_called()
+                mock_ddc.assert_not_called()
+                mock_center.assert_not_called()
 
-            # Second consecutive 'win' confirms physical switch -> Oink Shared-Win
-            daemon.handle_probe_observation("win", now=14.5)
-            mock_oink.assert_called_once_with("Shared-Win", "monitor mac->win")
-            mock_center.assert_not_called()
-            self.assertEqual(daemon.last_profile, "Shared-Win")
+                # Event-driven layout change Mac -> Win writes DDC once, still no probe
+                with open(catalog_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "catalog_cbor": _build_sample_catalog_b64(
+                                active_id=id_win,
+                                profiles=[(id_mac, "Shared-Mac"), (id_win, "Shared-Win")],
+                            ),
+                            "seq": 2,
+                        },
+                        f,
+                    )
+                daemon.run_once(now=31.0)
+                mock_probe.assert_not_called()
+                mock_ddc.assert_called_once_with(15, "layout=Shared-Win")
+                mock_center.assert_not_called()
 
-            # Sleep pauses and marks needs_reseed so waking on 'mac' re-seeds safely without spurious flip
-            mock_oink.reset_mock()
-            daemon.handle_probe_observation("asleep", now=20.0)
-            self.assertTrue(daemon.needs_reseed)
-            daemon.handle_probe_observation("mac", now=25.0)
-            daemon.handle_probe_observation("mac", now=26.5)
-            self.assertEqual(daemon.confirmed_monitor, "mac")
-            self.assertFalse(daemon.needs_reseed)
-            mock_oink.assert_not_called()
-
-            # Subsequent physical switch mac -> win -> mac centers cursor on return to mac
-            daemon.handle_probe_observation("win", now=30.0)
-            daemon.handle_probe_observation("win", now=31.5)
-            self.assertEqual(daemon.confirmed_monitor, "win")
-            mock_oink.reset_mock()
-            daemon.handle_probe_observation("mac", now=35.0)
-            daemon.handle_probe_observation("mac", now=36.5)
-            mock_oink.assert_called_once_with("Shared-Mac", "monitor win->mac")
-            mock_center.assert_called_once_with("monitor win->mac")
+                # Event-driven layout change Win -> Mac skips DDC and centers cursor
+                mock_ddc.reset_mock()
+                with open(catalog_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "catalog_cbor": _build_sample_catalog_b64(
+                                active_id=id_mac,
+                                profiles=[(id_mac, "Shared-Mac"), (id_win, "Shared-Win")],
+                            ),
+                            "seq": 3,
+                        },
+                        f,
+                    )
+                daemon.run_once(now=35.0)
+                mock_probe.assert_not_called()
+                mock_ddc.assert_not_called()
+                mock_center.assert_called_once_with("layout=Shared-Mac")
 
 
 class TestRepositoryHygiene(unittest.TestCase):
