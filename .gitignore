@@ -1,0 +1,15 @@
+# Local user configuration (may contain personal monitor UUIDs / layout IDs)
+config.json
+*.local.json
+
+# Runtime logs
+*.log
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS metadata
+.DS_Store
+Thumbs.db
