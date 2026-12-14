@@ -250,6 +250,7 @@ class TestDaemonStateMachine(unittest.TestCase):
 
                 # Event-driven layout change Win -> Mac skips DDC and centers cursor
                 mock_ddc.reset_mock()
+                prev_mtime_ns = os.stat(catalog_path).st_mtime_ns
                 with open(catalog_path, "w", encoding="utf-8") as f:
                     json.dump(
                         {
@@ -261,6 +262,9 @@ class TestDaemonStateMachine(unittest.TestCase):
                         },
                         f,
                     )
+                # Ensure deterministic mtime advance on filesystems with coarse timer resolution (e.g. Windows NTFS)
+                next_mtime_ns = prev_mtime_ns + 1_000_000_000
+                os.utime(catalog_path, ns=(next_mtime_ns, next_mtime_ns))
                 daemon.run_once(now=35.0)
                 mock_probe.assert_not_called()
                 mock_ddc.assert_not_called()
