@@ -1,5 +1,8 @@
 # oink-ddc-sync
 
+[![CI](https://github.com/wang5333/oink-ddc-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/wang5333/oink-ddc-sync/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 > **Unofficial companion tool for [Oink](https://github.com/oinkvm/oink).**
 > This is an independent third-party project. It makes **zero modifications** to Oink's source code and is not affiliated with or endorsed by Oink.
 

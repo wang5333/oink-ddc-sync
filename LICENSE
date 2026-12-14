@@ -19,9 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Notice: This project is an independent, unofficial companion tool for Oink
-(https://github.com/oinkvm/oink). It does not include, modify, or redistribute
-Oink source code or binaries, and is not affiliated with or endorsed by Oink.

@@ -1,0 +1,9 @@
+oink-ddc-sync Third-Party Notice
+
+This project is an independent, unofficial companion tool for Oink
+(https://github.com/oinkvm/oink). It does not include, modify, or redistribute
+Oink source code or binaries, and is not affiliated with or endorsed by Oink.
+
+On macOS, this tool invokes `m1ddc` (https://github.com/waydabber/m1ddc) as an
+external CLI installed separately by the user. Neither `m1ddc` source code nor
+binaries are bundled in this repository.
